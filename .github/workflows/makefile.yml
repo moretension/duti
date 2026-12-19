@@ -6,16 +6,100 @@ on:
   pull_request:
     branches: [ master ]
 
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-
+    name: Build & Test (macOS)
     runs-on: macos-latest
+    permissions:
+      contents: read
 
     steps:
-    - uses: actions/checkout@v2
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
-    - name: configure
-      run: autoreconf -i && ./configure
+      - name: Ensure autotools installed
+        run: |
+          if ! command -v autoreconf >/dev/null 2>&1; then
+            brew install autoconf
+          fi
 
-    - name: Install dependencies
-      run: make
+      - name: Configure
+        run: autoreconf -i && ./configure
+
+      - name: Build
+        run: make
+
+      - name: Smoke test binary
+        run: ./duti -V
+
+      - name: Run regression test suite (if present)
+        run: |
+          if [ -f ./tests/run_tests.sh ]; then
+            sh ./tests/run_tests.sh --all ./duti
+          fi
+
+  sanitizers:
+    name: AddressSanitizer & UBSan
+    runs-on: macos-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Build and test with ASan + UBSan
+        run: |
+          if [ -f ./tests/run_tests.sh ]; then
+            sh ./tests/run_tests.sh --sanitizers --all
+          else
+            TMPDIR="$(mktemp -d)" || exit 1
+            trap 'rm -rf "$TMPDIR"' EXIT
+            sed 's/@PACKAGE_VERSION@/ci/' version.c.in > "$TMPDIR/version.c"
+            clang -Wall -Wextra -Wformat=2 -Wno-deprecated-declarations \
+              -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+              -fno-omit-frame-pointer -g \
+              -I. -framework ApplicationServices -framework CoreFoundation \
+              duti.c handler.c plist.c util.c "$TMPDIR/version.c" \
+              -o "$TMPDIR/duti"
+            UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+              ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+              "$TMPDIR/duti" -V
+          fi
+
+  static-analysis:
+    name: Clang Static Analyzer
+    runs-on: macos-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Run clang --analyze
+        run: |
+          TMPDIR="$(mktemp -d)" || exit 1
+          trap 'rm -rf "$TMPDIR"' EXIT
+          for src in duti.c handler.c plist.c util.c; do
+            echo "Analyzing $src..."
+            clang --analyze \
+              -Xanalyzer -analyzer-output=text \
+              -Xanalyzer -analyzer-werror \
+              -Xanalyzer -analyzer-checker=core,security,unix,osx,optin.portability \
+              -Xanalyzer -analyzer-disable-checker=security.insecureAPI.DeprecatedOrUnsafeBufferHandling \
+              -Werror -Wno-deprecated-declarations \
+              -I. "$src" -o "$TMPDIR/$src.plist"
+          done
