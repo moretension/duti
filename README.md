@@ -14,6 +14,8 @@ given UTI.
 Compiling
 ---------
 
+Requires macOS 10.10 (Yosemite) or later.
+
     autoreconf -i
     ./configure
     make
@@ -29,7 +31,8 @@ Usage
 
 1. a settings file
 
-1. an XML [property list](https://en.wikipedia.org/wiki/Property_list) (plist)
+1. a [property list](https://en.wikipedia.org/wiki/Property_list) (plist, XML
+   or binary, up to 16 MiB with a dictionary root)
 
 1. command-line arguments.
 

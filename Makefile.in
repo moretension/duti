@@ -13,9 +13,9 @@ MANDIR=@mandir@
 DUTI_BUILD_DATE=@build_date@
 
 CC=		@CC@
+MACOSX_SDK=	@macosx_sdk@
 FRAMEWORKS=	-framework ApplicationServices -framework CoreFoundation
-OPTOPTS=	-isysroot @macosx_sdk@ \
-			@macosx_arches@ \
+OPTOPTS=	@macosx_arches@ \
 			-mmacosx-version-min=@macosx_dep_target@ \
 			@OPTOPTS@
 
@@ -30,51 +30,66 @@ MANTARGETS=	${MAN1TARGETS}
 
 DUTI_OBJ=	version.o util.o plist.o handler.o duti.o
 
+.PHONY : all check check-sanitizers dist install packageroot pkgmaker \
+	pkgbld pkgbldsigned pkgcln pkg pkgsigned clean distclean
+
 all : ${TARGETS}
 
 version.o : version.c
-	${CC} ${CFLAGS} -c ${srcdir}/version.c
+	${CC} -isysroot "${MACOSX_SDK}" ${CFLAGS} -c "${srcdir}/version.c"
 
 duti.o : duti.c
-	${CC} ${CFLAGS} -c ${srcdir}/duti.c
+	${CC} -isysroot "${MACOSX_SDK}" ${CFLAGS} -c "${srcdir}/duti.c"
 
 handler.o : handler.c
-	${CC} ${CFLAGS} -c ${srcdir}/handler.c
+	${CC} -isysroot "${MACOSX_SDK}" ${CFLAGS} -c "${srcdir}/handler.c"
 
 plist.o : plist.c
-	${CC} ${CFLAGS} -c ${srcdir}/plist.c
+	${CC} -isysroot "${MACOSX_SDK}" ${CFLAGS} -c "${srcdir}/plist.c"
 
 util.o : util.c
-	${CC} ${CFLAGS} -c ${srcdir}/util.c
+	${CC} -isysroot "${MACOSX_SDK}" ${CFLAGS} -c "${srcdir}/util.c"
 
 duti : ${DUTI_OBJ}
-	${CC} ${FRAMEWORKS} ${CFLAGS} -o duti ${DUTI_OBJ} ${LDFLAGS}
+	${CC} ${FRAMEWORKS} -isysroot "${MACOSX_SDK}" ${CFLAGS} -o duti ${DUTI_OBJ} ${LDFLAGS}
+
+check : all
+	@if [ -f "${srcdir}/tests/run_tests.sh" ]; then \
+	    sh "${srcdir}/tests/run_tests.sh" --baseline ./duti; \
+	else \
+	    echo "No test suite found at ${srcdir}/tests/run_tests.sh"; \
+	fi
+
+check-sanitizers :
+	@if [ -f "${srcdir}/tests/run_tests.sh" ]; then \
+	    sh "${srcdir}/tests/run_tests.sh" --sanitizers --all; \
+	else \
+	    echo "No test suite found at ${srcdir}/tests/run_tests.sh"; \
+	fi
 
 VERSION=$(shell date +%Y%m%d)
 DISTDIR=duti-${VERSION}
 
 dist : distclean
-	mkdir ../${DISTDIR}
-	tar -h -c -f - -X EXCLUDE . | tar xpf - -C ../${DISTDIR}
-	echo ${VERSION} > ../${DISTDIR}/VERSION
+	mkdir "../${DISTDIR}"
+	tar -c -f - -X EXCLUDE . | tar xpf - -C "../${DISTDIR}"
+	echo "${VERSION}" > "../${DISTDIR}/VERSION"
 	sed -e "s@INTERNAL@${VERSION}@" \
-		< configure.ac > ../${DISTDIR}/configure.ac
-	(cd "../${DISTDIR}"; autoconf; rm -rf autom4te.cache)
+		< configure.ac > "../${DISTDIR}/configure.ac"
+	(cd "../${DISTDIR}" && autoconf && rm -rf autom4te.cache)
 	for i in ${MANTARGETS}; do \
 	    sed -e 's@_DUTI_BUILD_DATE@${DUTI_BUILD_DATE}@g' \
-		    ../${DISTDIR}/$$i > ../${DISTDIR}/$$i.tmp; \
-	    mv -f ../${DISTDIR}/$$i.tmp ../${DISTDIR}/$$i; \
+		    "../${DISTDIR}/$$i" > "../${DISTDIR}/$$i.tmp"; \
+	    mv -f "../${DISTDIR}/$$i.tmp" "../${DISTDIR}/$$i"; \
 	done
-	(cd .. && tar cvfz ${DISTDIR}.tar.gz ${DISTDIR})
-	for c in sha1 rmd160 md5; do \
-	    (cd .. && openssl $$c ${DISTDIR}.tar.gz); \
-	done
+	(cd .. && tar cvfz "${DISTDIR}.tar.gz" "${DISTDIR}")
+	(cd .. && shasum -a 256 "${DISTDIR}.tar.gz")
 
 install : all
-	-mkdir -p ${DESTDIR}${BINDIR}
-	${INSTALL} -m 0755 -c ${TARGETS} ${DESTDIR}${BINDIR}/
-	-mkdir -p ${DESTDIR}${MANDIR}/man1
-	${INSTALL} -m 0644 -c ${MAN1TARGETS} ${DESTDIR}${MANDIR}/man1/
+	-mkdir -p "${DESTDIR}${BINDIR}"
+	${INSTALL} -m 0755 -c ${TARGETS} "${DESTDIR}${BINDIR}/"
+	-mkdir -p "${DESTDIR}${MANDIR}/man1"
+	${INSTALL} -m 0644 -c ${MAN1TARGETS} "${DESTDIR}${MANDIR}/man1/"
 
 PKGNAME=	duti-${VERSION}
 PKGDIR=		tmp/duti-installer
@@ -85,58 +100,54 @@ DEVUTILS=	/Developer/Applications/Utilities
 PKGMKR=		${DEVUTILS}/PackageMaker.app/Contents/MacOS/packagemaker
 
 packageroot : all
-	-mkdir -p -m 0755 ${PKGDIR}/${BINDIR}
+	-mkdir -p -m 0755 "${PKGDIR}/${BINDIR}"
 	for i in ${TARGETS}; do \
-	    ${INSTALL} -m 0755 -c $$i ${PKGDIR}/${BINDIR}/; \
+	    ${INSTALL} -m 0755 -c "$$i" "${PKGDIR}/${BINDIR}/"; \
 	done
-	-mkdir -p -m 0755 ${PKGDIR}/${MANDIR}
-	-mkdir -p -m 0755 ${PKGDIR}/${MANDIR}/man1
+	-mkdir -p -m 0755 "${PKGDIR}/${MANDIR}"
+	-mkdir -p -m 0755 "${PKGDIR}/${MANDIR}/man1"
 	for i in ${MANTARGETS}; do \
-	    ${INSTALL} -m 0644 $$i ${PKGDIR}/${MANDIR}/man1/; \
+	    ${INSTALL} -m 0644 "$$i" "${PKGDIR}/${MANDIR}/man1/"; \
 	    sed -e 's@_DUTI_BUILD_DATE@${DUTI_BUILD_DATE}@g' \
-		    ${PKGDIR}/${MANDIR}/man1/$$i > \
-		    ${PKGDIR}/${MANDIR}/man1/$$i.tmp; \
-	    mv -f ${PKGDIR}/${MANDIR}/man1/$$i.tmp \
-		    ${PKGDIR}/${MANDIR}/man1/$$i; \
+		    "${PKGDIR}/${MANDIR}/man1/$$i" > \
+		    "${PKGDIR}/${MANDIR}/man1/$$i.tmp"; \
+	    mv -f "${PKGDIR}/${MANDIR}/man1/$$i.tmp" \
+		    "${PKGDIR}/${MANDIR}/man1/$$i"; \
 	done
-	-mkdir -p -m 0755 ${PKGINFODIR}
+	-mkdir -p -m 0755 "${PKGINFODIR}"
 	for i in ${PKGINFO}; do \
-	    sed -e 's@_DUTI_VERSION@${VERSION}@g' $$i \
-			> ${PKGINFODIR}/`basename $$i`; \
+	    sed -e 's@_DUTI_VERSION@${VERSION}@g' "$$i" \
+			> "${PKGINFODIR}/$$(basename "$$i")"; \
 	done
 	for i in ${PKGRSRC}; do \
-	    ${INSTALL} -m 0644 -c $$i ${PKGINFODIR}/`basename $$i`; \
+	    ${INSTALL} -m 0644 -c "$$i" "${PKGINFODIR}/$$(basename "$$i")"; \
 	done
-	sudo chown -R root:wheel ${PKGDIR}
-	sudo chgrp admin ${PKGDIR}
+	sudo chown -R root:wheel "${PKGDIR}"
+	sudo chgrp admin "${PKGDIR}"
 
 pkgmaker : packageroot
-	${PKGMKR} -build -p ../${PKGNAME}.pkg \
-	    -f ${PKGDIR} -r ${PKGINFODIR} \
-	    -i ${PKGINFODIR}/Info.plist \
-	    -d ${PKGINFODIR}/Description.plist
-	(cd .. && tar cvfz ${PKGNAME}.pkg.tar.gz ${PKGNAME}.pkg)
+	"${PKGMKR}" -build -p "../${PKGNAME}.pkg" \
+	    -f "${PKGDIR}" -r "${PKGINFODIR}" \
+	    -i "${PKGINFODIR}/Info.plist" \
+	    -d "${PKGINFODIR}/Description.plist"
+	(cd .. && tar cvfz "${PKGNAME}.pkg.tar.gz" "${PKGNAME}.pkg")
 	sudo rm -rf tmp
-	for c in sha1 rmd160 md5; do \
-	    (cd ..; openssl $$c ${PKGNAME}.pkg.tar.gz); \
-	done
+	(cd .. && shasum -a 256 "${PKGNAME}.pkg.tar.gz")
 
 pkgbld : packageroot
-	pkgbuild --root ${PKGDIR} \
+	pkgbuild --root "${PKGDIR}" \
             --identifier public-domain.mortensen.duti-installer \
-	    --version ${VERSION} \
-	    ../${PKGNAME}.pkg
+	    --version "${VERSION}" \
+	    "../${PKGNAME}.pkg"
 
 pkgbldsigned : pkgbld
-	/bin/mv ../${PKGNAME}.pkg ../${PKGNAME}-unsigned.pkg
-	productsign --timestamp --sign "${INST_KEY}" ../${PKGNAME}-unsigned.pkg ../${PKGNAME}.pkg
+	/bin/mv "../${PKGNAME}.pkg" "../${PKGNAME}-unsigned.pkg"
+	productsign --timestamp --sign "${INST_KEY}" "../${PKGNAME}-unsigned.pkg" "../${PKGNAME}.pkg"
 
 pkgcln :
-	(cd .. && tar cvfz ${PKGNAME}.pkg.tar.gz ${PKGNAME}.pkg)
+	(cd .. && tar cvfz "${PKGNAME}.pkg.tar.gz" "${PKGNAME}.pkg")
 	sudo rm -rf tmp
-	for c in sha1 rmd160 md5; do \
-	    (cd ..; openssl $$c ${PKGNAME}.pkg.tar.gz); \
-	done
+	(cd .. && shasum -a 256 "${PKGNAME}.pkg.tar.gz")
 
 pkg : pkgbld pkgcln
 
