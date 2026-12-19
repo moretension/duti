@@ -129,7 +129,9 @@ If the extension of the file given to
 is
 .IR \.plist ,
 .B duti
-treats the file as an XML property list (plist).
+treats the file as a property list (plist, XML or binary).
+Property list files are limited to 16 MiB in size and must have a dictionary
+as their root object.
 The plist must contain a key-value pair, in which the key is "DUTISettings"
 and the value is an array of dictionaries. Each dictionary in the array
 contains three key-value pairs representing the application's bundle ID,
@@ -317,9 +319,9 @@ in the Apple Developer Documentation Archive at:
 To get a list of UTIs on your system, you can use the following command line:
 .sp
 .br
-	$(mdfind -name lsregister) -dump | grep -E '^uti:' \\
+	/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \\
 .br
-		| awk '{ print $2 }' | sort | uniq
+		-dump | grep -E '^uti:' | awk '{ print $2 }' | sort -u
 .sp
 .SH SEE ALSO
 plutil(1), plist(5)
