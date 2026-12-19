@@ -24,12 +24,4 @@ void		duti_fprint_sanitized( FILE *, const char * );
 int		duti_open_regular_file( int, const char * );
 int		duti_clear_nonblock( int );
 
-
-struct ll {
-    char	*l_path;
-    struct ll	*l_next;
-};
-
-void		lladd( const char *, struct ll ** );
-
 #endif /* DUTI_UTIL_H */

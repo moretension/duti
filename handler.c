@@ -4,27 +4,74 @@
 #include <sys/types.h>
 #include <sys/param.h>
 #include <sys/stat.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "handler.h"
 #include "plist.h"
 #include "util.h"
 
-extern int		verbose;
-extern struct roles	rtm[];
-int			nroles;
+#define DUTI_MAX_DUMP_DEPTH	64
+
+int			nroles = 5;
 
 static void dump_cf_array( const void *value, void *context );
 static void dump_cf_dictionary( const void *key, const void *value, void *context );
 
+    static void
+print_tabs( unsigned int depth )
+{
+    unsigned int	i;
+
+    for ( i = 0; i < depth; i++ ) {
+	putchar( '\t' );
+    }
+}
+
+    static int
+is_plist_filename( const char *name )
+{
+    const char		*base;
+    const char		*p;
+
+    if ( name == NULL ) {
+	return( 0 );
+    }
+    base = strrchr( name, '/' );
+    base = ( base != NULL ) ? base + 1 : name;
+
+    if (( p = strrchr( base, '.' )) != NULL ) {
+	if ( strcmp( p + 1, "plist" ) == 0 ) {
+	    return( 1 );
+	}
+    }
+
+    return( 0 );
+}
+
+    static int
+cmp_strptr( const void *a, const void *b )
+{
+    const char * const	*sa = ( const char * const * )a;
+    const char * const	*sb = ( const char * const * )b;
+
+    return( strcmp( *sa, *sb ));
+}
 
     int
 duti_is_conformant_uti( CFStringRef uti )
 {
+    if ( uti == NULL || CFGetTypeID( uti ) != CFStringGetTypeID()) {
+	return( 0 );
+    }
+
     /*
      * this is gross, but the kUTType CFStringRefs aren't constant, so
      * there's no convenient way to make a simple CFStringRef array (not
@@ -34,11 +81,11 @@ duti_is_conformant_uti( CFStringRef uti )
      */
 
     if ( UTTypeConformsTo( uti, kUTTypeItem ) ||
-                UTTypeConformsTo( uti, kUTTypeContent ) ||
-                UTTypeConformsTo( uti, kUTTypeMessage ) ||
-                UTTypeConformsTo( uti, kUTTypeContact ) ||
-                UTTypeConformsTo( uti, kUTTypeArchive )) {
-        return( 1 );
+		UTTypeConformsTo( uti, kUTTypeContent ) ||
+		UTTypeConformsTo( uti, kUTTypeMessage ) ||
+		UTTypeConformsTo( uti, kUTTypeContact ) ||
+		UTTypeConformsTo( uti, kUTTypeArchive )) {
+	return( 1 );
     }
 
     return( 0 );
@@ -51,6 +98,11 @@ set_uti_handler( CFStringRef bid, CFStringRef type, LSRolesMask mask )
     char		cb[ MAXPATHLEN ];
     char		ct[ MAXPATHLEN ];
 
+    if ( bid == NULL || type == NULL ) {
+	fprintf( stderr, "%s: invalid argument\n", __func__ );
+	return( 1 );
+    }
+
     /* get C strings to use in output. CFShow is inadequate. */
     if ( cf2c( bid, cb, sizeof( cb )) != 0 ) {
 	/* something reasonable on error */
@@ -60,20 +112,27 @@ set_uti_handler( CFStringRef bid, CFStringRef type, LSRolesMask mask )
 	strlcpy( ct, "UTI", sizeof( ct ));
     }
 
-    
     if ( !duti_is_conformant_uti( type )) {
-	fprintf( stderr, "%s does not conform to any UTI hierarchy\n", ct );
+	duti_fprint_sanitized( stderr, ct );
+	fprintf( stderr, " does not conform to any UTI hierarchy\n" );
 	return( 1 );
     }
 
     if ( verbose ) {
-	printf( "setting %s as handler for %s\n", cb, ct );
+	printf( "setting " );
+	duti_fprint_sanitized( stdout, cb );
+	printf( " as handler for " );
+	duti_fprint_sanitized( stdout, ct );
+	printf( "\n" );
     }
 
     rc = LSSetDefaultRoleHandlerForContentType( type, mask, bid );
     if ( rc != noErr ) {
-	fprintf( stderr, "failed to set %s as handler "
-		"for %s (error %d)\n", cb, ct, ( int )rc );
+	fprintf( stderr, "failed to set " );
+	duti_fprint_sanitized( stderr, cb );
+	fprintf( stderr, " as handler for " );
+	duti_fprint_sanitized( stderr, ct );
+	fprintf( stderr, " (error %d)\n", ( int )rc );
     }
 
     return(( int )rc );
@@ -86,6 +145,11 @@ set_url_handler( CFStringRef bid, CFStringRef url_scheme )
     char		cb[ MAXPATHLEN ];
     char		cu[ MAXPATHLEN ];
 
+    if ( bid == NULL || url_scheme == NULL ) {
+	fprintf( stderr, "%s: invalid argument\n", __func__ );
+	return( 1 );
+    }
+
     if ( cf2c( bid, cb, sizeof( cb )) != 0 ) {
 	strlcpy( cb, "bundle_id", sizeof( cb ));
     }
@@ -94,53 +158,68 @@ set_url_handler( CFStringRef bid, CFStringRef url_scheme )
     }
 
     if ( verbose ) {
-	printf( "setting %s as handler for %s:// URLs\n", cb, cu );
+	printf( "setting " );
+	duti_fprint_sanitized( stdout, cb );
+	printf( " as handler for " );
+	duti_fprint_sanitized( stdout, cu );
+	printf( ":// URLs\n" );
     }
 
     rc = LSSetDefaultHandlerForURLScheme( url_scheme, bid );
     if ( rc != noErr ) {
-	fprintf( stderr, "failed to set %s as handler "
-		 "for %s:// (error %d)\n", cb, cu, ( int )rc );
+	fprintf( stderr, "failed to set " );
+	duti_fprint_sanitized( stderr, cb );
+	fprintf( stderr, " as handler for " );
+	duti_fprint_sanitized( stderr, cu );
+	fprintf( stderr, ":// (error %d)\n", ( int )rc );
     }
 
     return(( int )rc );
 }
 
-    int
-fsethandler( char *spath )
+    static int
+fsethandler_stream( FILE *f, int close_stream )
 {
-    FILE	*f = NULL;
     char	line[ MAXPATHLEN * 2 ];
-    char	*handler, *type, *role;
+    char	*p, *handler, *type, *role;
     char	**lineav = NULL;
     int		linenum = 0, rc = 0;
-    int		len, htype;
+    int		rstatus, htype;
 
-    if ( spath != NULL ) {
-	if (( f = fopen( spath, "r" )) == NULL ) {
-	    fprintf( stderr, "fopen %s: %s\n", spath, strerror( errno ));
-	    return( 1 );
+    for (;;) {
+	rstatus = duti_readline( f, line, sizeof( line ));
+	if ( rstatus == DUTI_READLINE_EOF ) {
+	    break;
 	}
-    } else {
-	f = stdin;
-    }
-
-    while ( fgets( line, sizeof( line ), f ) != NULL ) {
 	linenum++;
 
-	len = strlen( line );
-	if ( line[ len - 1 ] != '\n' ) {
+	if ( rstatus == DUTI_READLINE_TOO_LONG ) {
 	    fprintf( stderr, "line %d: line too long\n", linenum );
-	    exit( 2 );
+	    rc = 2;
+	    break;
 	}
-	line[ len - 1 ] = '\0';
+	if ( rstatus == DUTI_READLINE_NUL_BYTE ) {
+	    fprintf( stderr, "line %d: embedded NUL byte not allowed\n",
+		    linenum );
+	    rc = 2;
+	    break;
+	}
+	if ( rstatus != DUTI_READLINE_OK ) {
+	    perror( "read" );
+	    rc = 2;
+	    break;
+	}
 
-	/* skip blanks and comments */
-	if ( *line == '\0' || *line == '#' ) {
+	/* skip leading whitespace, blanks, and comments */
+	p = line;
+	while ( *p != '\0' && isspace(( unsigned char )*p )) {
+	    p++;
+	}
+	if ( *p == '\0' || *p == '#' ) {
 	    continue;
 	}
-	
-	htype = parseline( line, &lineav );
+
+	htype = parseline( p, &lineav );
 	switch ( htype ) {
 	case DUTI_TYPE_UTI_HANDLER:
 	    handler = lineav[ 0 ];
@@ -151,6 +230,7 @@ fsethandler( char *spath )
 	case DUTI_TYPE_URL_HANDLER:
 	    handler = lineav[ 0 ];
 	    type = lineav[ 1 ];
+	    role = NULL;
 	    break;
 
 	default:
@@ -159,30 +239,72 @@ fsethandler( char *spath )
 	    continue;
 	}
 
-	if ( htype == DUTI_TYPE_UTI_HANDLER ) {
-	    duti_handler_set( handler, type, role );
-	} else if ( htype == DUTI_TYPE_URL_HANDLER ) {
-	    duti_handler_set( handler, type, NULL );
+	if ( duti_handler_set( handler, type, role ) != 0 ) {
+	    rc = 1;
 	}
     }
-    if ( ferror( f )) {
-	perror( "fgets" );
-	rc = 1;
-    }
-    if ( fclose( f ) != 0 ) {
-	perror( "fclose" );
-	rc = 1;
+
+    if ( close_stream ) {
+	if ( fclose( f ) != 0 ) {
+	    perror( "fclose" );
+	    if ( rc == 0 ) {
+		rc = 1;
+	    }
+	}
     }
 
     return( rc );
 }
 
     int
-psethandler( char *spath )
+fsethandler_fd( int fd, const char *spath )
 {
-    CFDictionaryRef	plist;
+    FILE	*f;
+
+    if ( fd < 0 ) {
+	fprintf( stderr, "%s: invalid file descriptor\n", __func__ );
+	return( 1 );
+    }
+
+    if (( f = fdopen( fd, "r" )) == NULL ) {
+	int saved_errno = errno;
+	close( fd );
+	fprintf( stderr, "fdopen " );
+	duti_fprint_sanitized( stderr, ( spath != NULL ) ? spath : "(fd)" );
+	fprintf( stderr, ": %s\n", strerror( saved_errno ));
+	return( 1 );
+    }
+
+    return( fsethandler_stream( f, 1 ));
+}
+
+    int
+fsethandler( char *spath )
+{
+    int		fd;
+
+    if ( spath == NULL ) {
+	return( fsethandler_stream( stdin, 0 ));
+    }
+
+    if (( fd = duti_open_regular_file( AT_FDCWD, spath )) < 0 ) {
+	fprintf( stderr, "open " );
+	duti_fprint_sanitized( stderr, spath );
+	fprintf( stderr, ": %s\n", strerror( errno ));
+	return( 1 );
+    }
+
+    return( fsethandler_fd( fd, spath ));
+}
+
+    static int
+psethandler_apply( CFDictionaryRef plist, const char *spath )
+{
+    CFTypeRef		raw_dharray;
     CFArrayRef		dharray;
+    CFTypeRef		raw_entry;
     CFDictionaryRef	dhentry;
+    CFTypeRef		raw_bid, raw_uti, raw_role, raw_url_scheme;
     CFStringRef		bid, uti, role, url_scheme;
     CFIndex		count, index;
 
@@ -191,52 +313,76 @@ psethandler( char *spath )
     char		handler[ MAXPATHLEN ], type[ MAXPATHLEN ];
     char		crole[ 255 ];
 
-    if ( !spath ) {
-	fprintf( stderr, "%s: invalid argument supplied\n", __FUNCTION__ );
-	return( 1 );
-    }
-
-    if ( read_plist( spath, &plist ) != 0 ) {
-	fprintf( stderr, "%s: failed to read plist\n", __FUNCTION__ );
-	return( 1 );
-    }
-
-    if ( !plist ) {
-	fprintf( stderr, "%s: Invalid plist\n", __FUNCTION__ );
-	return( 1 );
-    }
-
-    if (( dharray = CFDictionaryGetValue( plist,
+    if (( raw_dharray = CFDictionaryGetValue( plist,
 			DUTI_KEY_SETTINGS )) == NULL ) {
-	fprintf( stderr, "%s is missing the settings array\n", spath );
-	CFRelease( plist );
+	duti_fprint_sanitized( stderr, spath );
+	fprintf( stderr, " is missing the settings array\n" );
 	return( 1 );
     }
+
+    if ( CFGetTypeID( raw_dharray ) != CFArrayGetTypeID()) {
+	duti_fprint_sanitized( stderr, spath );
+	fprintf( stderr, ": DUTISettings must be an array\n" );
+	return( 1 );
+    }
+    dharray = ( CFArrayRef )raw_dharray;
 
     count = CFArrayGetCount( dharray );
     for ( index = 0; index < count; index++ ) {
-	dhentry = CFArrayGetValueAtIndex( dharray, index );
-
-	if (( bid = CFDictionaryGetValue( dhentry,
-			DUTI_KEY_BUNDLEID )) == NULL ) {
-	    fprintf( stderr, "Entry %d missing bundle ID\n", ( int )index );
+	raw_entry = CFArrayGetValueAtIndex( dharray, index );
+	if ( raw_entry == NULL ||
+		CFGetTypeID( raw_entry ) != CFDictionaryGetTypeID()) {
+	    fprintf( stderr, "Entry %ld is not a dictionary\n", ( long )index );
 	    rc = 1;
 	    continue;
 	}
-	if (( url_scheme = CFDictionaryGetValue( dhentry,
+	dhentry = ( CFDictionaryRef )raw_entry;
+
+	if (( raw_bid = CFDictionaryGetValue( dhentry,
+			DUTI_KEY_BUNDLEID )) == NULL ||
+		CFGetTypeID( raw_bid ) != CFStringGetTypeID()) {
+	    fprintf( stderr, "Entry %ld missing or invalid bundle ID\n",
+		    ( long )index );
+	    rc = 1;
+	    continue;
+	}
+	bid = ( CFStringRef )raw_bid;
+
+	uti = NULL;
+	role = NULL;
+	url_scheme = NULL;
+
+	if (( raw_url_scheme = CFDictionaryGetValue( dhentry,
 				DUTI_KEY_URLSCHEME )) != NULL ) {
-	    htype = DUTI_TYPE_URL_HANDLER;
-	} else if (( uti = CFDictionaryGetValue( dhentry,
-				DUTI_KEY_UTI )) != NULL ) {
-	    if (( role = CFDictionaryGetValue( dhentry,
-				DUTI_KEY_ROLE )) == NULL ) {
-		fprintf( stderr, "Entry %d missing role\n", ( int )index );
+	    if ( CFGetTypeID( raw_url_scheme ) != CFStringGetTypeID()) {
+		fprintf( stderr, "Entry %ld has invalid URL scheme\n",
+			( long )index );
 		rc = 1;
 		continue;
 	    }
+	    url_scheme = ( CFStringRef )raw_url_scheme;
+	    htype = DUTI_TYPE_URL_HANDLER;
+	} else if (( raw_uti = CFDictionaryGetValue( dhentry,
+				DUTI_KEY_UTI )) != NULL ) {
+	    if ( CFGetTypeID( raw_uti ) != CFStringGetTypeID()) {
+		fprintf( stderr, "Entry %ld has invalid UTI\n",
+			( long )index );
+		rc = 1;
+		continue;
+	    }
+	    if (( raw_role = CFDictionaryGetValue( dhentry,
+				DUTI_KEY_ROLE )) == NULL ||
+		    CFGetTypeID( raw_role ) != CFStringGetTypeID()) {
+		fprintf( stderr, "Entry %ld missing or invalid role\n",
+			( long )index );
+		rc = 1;
+		continue;
+	    }
+	    uti = ( CFStringRef )raw_uti;
+	    role = ( CFStringRef )raw_role;
 	    htype = DUTI_TYPE_UTI_HANDLER;
 	} else {
-	    fprintf( stderr, "Entry %d invalid\n", ( int )index );
+	    fprintf( stderr, "Entry %ld invalid\n", ( long )index );
 	    rc = 1;
 	    continue;
 	}
@@ -272,85 +418,204 @@ psethandler( char *spath )
 	}
     }
 
-    if ( plist != NULL ) {
-	CFRelease( plist );
+    return( rc );
+}
+
+    int
+psethandler_fd( int fd, const char *spath )
+{
+    CFDictionaryRef	plist = NULL;
+    int			rc;
+
+    if ( fd < 0 || spath == NULL ) {
+	if ( fd >= 0 ) {
+	    close( fd );
+	}
+	fprintf( stderr, "%s: invalid argument supplied\n", __func__ );
+	return( 1 );
     }
+
+    if ( read_plist_fd( fd, spath, &plist ) != 0 ) {
+	close( fd );
+	fprintf( stderr, "%s: failed to read plist\n", __func__ );
+	return( 1 );
+    }
+    close( fd );
+
+    if ( plist == NULL ) {
+	fprintf( stderr, "%s: Invalid plist\n", __func__ );
+	return( 1 );
+    }
+
+    rc = psethandler_apply( plist, spath );
+    CFRelease( plist );
 
     return( rc );
 }
 
     int
-dirsethandler( char *dirpath )
+psethandler( char *spath )
+{
+    int			fd;
+
+    if ( spath == NULL ) {
+	fprintf( stderr, "%s: invalid argument supplied\n", __func__ );
+	return( 1 );
+    }
+
+    if (( fd = duti_open_regular_file( AT_FDCWD, spath )) < 0 ) {
+	fprintf( stderr, "open " );
+	duti_fprint_sanitized( stderr, spath );
+	fprintf( stderr, ": %s\n", strerror( errno ));
+	return( 1 );
+    }
+
+    return( psethandler_fd( fd, spath ));
+}
+
+    int
+duti_apply_regfile_fd( int fd, const char *spath )
+{
+    if ( is_plist_filename( spath )) {
+	return( psethandler_fd( fd, spath ));
+    }
+    return( fsethandler_fd( fd, spath ));
+}
+
+    int
+dirsethandler_fd( int dfd, const char *dirpath )
 {
     DIR			*d = NULL;
     struct dirent	*de;
-    struct ll		*head = NULL;
-    struct ll		*cur, *tmp;
     struct stat		st;
+    char		**names = NULL;
+    size_t		nentries = 0, cap = 0, i;
     char		path[ MAXPATHLEN ];
-    char		*p;
     int			rc = 0;
-    int			( *dhandler_f )( char * );
+    int			dir_fd;
 
-    if (( d = opendir( dirpath )) == NULL ) {
-	fprintf( stderr, "opendir %s: %s\n", dirpath, strerror( errno ));
-	exit( 2 );
+    if ( dfd < 0 || dirpath == NULL ) {
+	if ( dfd >= 0 ) {
+	    close( dfd );
+	}
+	fprintf( stderr, "%s: invalid argument\n", __func__ );
+	return( 2 );
+    }
+
+    if (( d = fdopendir( dfd )) == NULL ) {
+	int saved_errno = errno;
+	close( dfd );
+	fprintf( stderr, "fdopendir " );
+	duti_fprint_sanitized( stderr, dirpath );
+	fprintf( stderr, ": %s\n", strerror( saved_errno ));
+	return( 2 );
+    }
+
+    dir_fd = dirfd( d );
+    if ( dir_fd < 0 ) {
+	fprintf( stderr, "dirfd failed: %s\n", strerror( errno ));
+	closedir( d );
+	return( 2 );
     }
 
     while (( de = readdir( d )) != NULL ) {
+	char		*dupname;
+
 	if ( de->d_name[ 0 ] == '.' ) {
 	    continue;
 	}
 
-	if ( snprintf( path, MAXPATHLEN, "%s/%s",
-		dirpath, de->d_name ) >= MAXPATHLEN ) {
-	    fprintf( stderr, "%s/%s: path too long\n", dirpath, de->d_name );
-	    continue;
-	}
-
 	/* skip anything that isn't a file or does not resolve to a file. */
-	if ( stat( path, &st ) != 0 ) {
-	    fprintf( stderr, "stat %s: %s\n", path, strerror( errno ));
+	if ( fstatat( dir_fd, de->d_name, &st, 0 ) != 0 ) {
+	    fprintf( stderr, "stat " );
+	    duti_fprint_sanitized( stderr, dirpath );
+	    fprintf( stderr, "/" );
+	    duti_fprint_sanitized( stderr, de->d_name );
+	    fprintf( stderr, ": %s\n", strerror( errno ));
 	    continue;
 	}
 	if ( !S_ISREG( st.st_mode )) {
 	    continue;
 	}
-	
-	/*
-	 * build a sorted list of files in the directory
-	 * so the admin can dictate in what order they'll
-	 * be processed, allowing handler precedence.
-	 *
-	 * HFS+ appears to store files in lexical order
-	 * on disk, but we can't count on an HFS+ volume.
-	 */
-	lladd( path, &head );
-    }
-    if ( closedir( d ) != 0 ) {
-	fprintf( stderr, "closedir: %s\n", strerror( errno ));
-	rc = 1;
+
+	if ( nentries == cap ) {
+	    size_t	newcap = ( cap == 0 ) ? 16 : cap * 2;
+	    char	**newnames;
+
+	    if ( newcap < cap || newcap > SIZE_MAX / sizeof( char * )) {
+		fprintf( stderr, "%s: too many directory entries\n", __func__ );
+		rc = 2;
+		goto dir_cleanup;
+	    }
+	    if (( newnames = ( char ** )realloc( names,
+		    newcap * sizeof( char * ))) == NULL ) {
+		perror( "realloc" );
+		rc = 2;
+		goto dir_cleanup;
+	    }
+	    names = newnames;
+	    cap = newcap;
+	}
+
+	if (( dupname = strdup( de->d_name )) == NULL ) {
+	    perror( "strdup" );
+	    rc = 2;
+	    goto dir_cleanup;
+	}
+	names[ nentries++ ] = dupname;
     }
 
-    for ( cur = head; cur != NULL; cur = tmp ) {
-	dhandler_f = fsethandler;
-	if (( p = strrchr( cur->l_path, '.' )) != NULL ) {
-	    p++;
-	    if ( strcmp( p, "plist" ) == 0 ) {
-		dhandler_f = psethandler;
-	    }
+    /*
+     * Sort entries in lexical order so the admin can dictate in what order
+     * they'll be processed, allowing handler precedence.
+     */
+    if ( nentries > 1 ) {
+	qsort( names, nentries, sizeof( char * ), cmp_strptr );
+    }
+
+    for ( i = 0; i < nentries; i++ ) {
+	int		n, efd;
+
+	n = snprintf( path, sizeof( path ), "%s/%s", dirpath, names[ i ] );
+	if ( n < 0 || ( size_t )n >= sizeof( path )) {
+	    duti_fprint_sanitized( stderr, dirpath );
+	    fprintf( stderr, "/" );
+	    duti_fprint_sanitized( stderr, names[ i ] );
+	    fprintf( stderr, ": path too long\n" );
+	    rc = 1;
+	    continue;
+	}
+
+	if (( efd = duti_open_regular_file( dir_fd, names[ i ] )) < 0 ) {
+	    fprintf( stderr, "open " );
+	    duti_fprint_sanitized( stderr, path );
+	    fprintf( stderr, ": %s\n", strerror( errno ));
+	    rc = 1;
+	    continue;
 	}
 
 	if ( verbose ) {
-	    printf( "Applying settings from %s\n", cur->l_path );
-	}
-	if ( dhandler_f( cur->l_path ) != 0 ) {
-	    rc = 1;
+	    printf( "Applying settings from " );
+	    duti_fprint_sanitized( stdout, path );
+	    printf( "\n" );
 	}
 
-	tmp = cur->l_next;
-	free( cur->l_path );
-	free( cur );
+	if ( duti_apply_regfile_fd( efd, path ) != 0 ) {
+	    rc = 1;
+	}
+    }
+
+dir_cleanup:
+    for ( i = 0; i < nentries; i++ ) {
+	free( names[ i ] );
+    }
+    free( names );
+
+    if ( closedir( d ) != 0 ) {
+	fprintf( stderr, "closedir: %s\n", strerror( errno ));
+	if ( rc == 0 ) {
+	    rc = 1;
+	}
     }
 
     return( rc );
@@ -364,9 +629,9 @@ uti_handler_show( char *uti, int showall )
     CFStringRef		cfhandler = NULL;
     char		dh[ MAXPATHLEN ];
     int			rc = 0;
-    int			count, i;
+    CFIndex		count, i;
 
-    if ( uti == NULL ) {
+    if ( !duti_is_valid_type_arg( uti )) {
 	fprintf( stderr, "Invalid UTI.\n" );
 	return( 2 );
     }
@@ -380,48 +645,55 @@ uti_handler_show( char *uti, int showall )
 				cfuti, kLSRolesAll )) == NULL ) {
 	    if (( cfhandlers = LSCopyAllHandlersForURLScheme(
 					cfuti )) == NULL ) {
-		fprintf( stderr, "%s: no handlers\n", uti );
+		duti_fprint_sanitized( stderr, uti );
+		fprintf( stderr, ": no handlers\n" );
 		rc = 1;
 		goto uti_show_done;
 	    }
 	}
 
 	if ( verbose ) {
-	    printf( "All handlers for %s:\n", uti );
+	    printf( "All handlers for " );
+	    duti_fprint_sanitized( stdout, uti );
+	    printf( ":\n" );
 	}
 
 	count = CFArrayGetCount( cfhandlers );
 	for ( i = 0; i < count; i++ ) {
-	    cfhandler = CFArrayGetValueAtIndex( cfhandlers, i );
-	    if ( cf2c( cfhandler, dh, sizeof( dh )) != 0 ) {
+	    CFStringRef entry = ( CFStringRef )CFArrayGetValueAtIndex(
+				cfhandlers, i );
+	    if ( cf2c( entry, dh, sizeof( dh )) != 0 ) {
 		rc = 2;
 		continue;
 	    }
-	    printf( "%s\n", dh );
+	    duti_fprint_sanitized( stdout, dh );
+	    putchar( '\n' );
 	    memset( dh, 0, sizeof( dh ));
 	}
-	
-	cfhandler = NULL;
     } else {
 	if (( cfhandler = LSCopyDefaultRoleHandlerForContentType(
 				cfuti, kLSRolesAll )) == NULL ) {
 	    if (( cfhandler = LSCopyDefaultHandlerForURLScheme(
 					cfuti )) == NULL ) {
-		fprintf( stderr, "%s: no default handler\n", uti );
+		duti_fprint_sanitized( stderr, uti );
+		fprintf( stderr, ": no default handler\n" );
 		rc = 1;
 		goto uti_show_done;
 	    }
 	}
 
-	if ( cf2c( cfhandler, dh, MAXPATHLEN ) != 0 ) {
+	if ( cf2c( cfhandler, dh, sizeof( dh )) != 0 ) {
 	    rc = 2;
 	    goto uti_show_done;
 	}
 
 	if ( verbose ) {
-	    printf( "Default handler for %s: ", uti );
+	    printf( "Default handler for " );
+	    duti_fprint_sanitized( stdout, uti );
+	    printf( ": " );
 	}
-	printf( "%s\n", dh );
+	duti_fprint_sanitized( stdout, dh );
+	putchar( '\n' );
     }
 
 uti_show_done:
@@ -447,14 +719,30 @@ duti_handler_set( char *bid, char *type, char *role )
     int			rc = 0;
     int			i = 0;
 
+    if ( !duti_is_valid_bundle_id( bid )) {
+	fprintf( stderr, "invalid bundle identifier\n" );
+	return( 2 );
+    }
+
     if ( role != NULL ) {
+	if ( !duti_is_valid_type_arg( type )) {
+	    fprintf( stderr, "invalid type identifier\n" );
+	    return( 2 );
+	}
 	for ( i = 0; i < nroles; i++ ) {
 	    if ( strcasecmp( role, rtm[ i ].r_role ) == 0 ) {
 		break;
 	    }
 	}
 	if ( i >= nroles ) {
-	    fprintf( stderr, "role \"%s\" unrecognized\n", role );
+	    fprintf( stderr, "role \"" );
+	    duti_fprint_sanitized( stderr, role );
+	    fprintf( stderr, "\" unrecognized\n" );
+	    return( 2 );
+	}
+    } else {
+	if ( !duti_is_valid_url_scheme( type )) {
+	    fprintf( stderr, "invalid URL scheme\n" );
 	    return( 2 );
 	}
     }
@@ -463,7 +751,7 @@ duti_handler_set( char *bid, char *type, char *role )
 	if ( *type == '.' ) {
 	    type++;
 	    if ( *type == '\0' ) {
-		fprintf( stderr, "duti_handler_set: invalid empty type" );
+		fprintf( stderr, "duti_handler_set: invalid empty type\n" );
 		rc = 2;
 		goto duti_set_cleanup;
 	    }
@@ -492,7 +780,9 @@ duti_handler_set( char *bid, char *type, char *role )
 
 	    if ( preferredUTI == NULL ) {
 		fprintf( stderr, "failed to create preferred "
-				 "identifier for type %s", type );
+				 "identifier for type " );
+		duti_fprint_sanitized( stderr, type );
+		fprintf( stderr, "\n" );
 		rc = 2;
 		goto duti_set_cleanup;
 	    }
@@ -510,9 +800,11 @@ duti_handler_set( char *bid, char *type, char *role )
 		if ( cf2c( preferredUTI, cdyn, sizeof( cdyn )) != 0 ) {
 		    strlcpy( cdyn, "dyn.*", sizeof( cdyn ));
 		}
-		fprintf( stderr, "no registered UTI for type \"%s\" "
-				 "(resolved to dynamic UTI %s); "
-				 "cannot set handler\n", type, cdyn );
+		fprintf( stderr, "no registered UTI for type \"" );
+		duti_fprint_sanitized( stderr, type );
+		fprintf( stderr, "\" (resolved to dynamic UTI " );
+		duti_fprint_sanitized( stderr, cdyn );
+		fprintf( stderr, "); cannot set handler\n" );
 		rc = 2;
 		goto duti_set_cleanup;
 	    }
@@ -525,7 +817,7 @@ duti_handler_set( char *bid, char *type, char *role )
     if ( preferredUTI != NULL ) {
 	if (( cf_type = CFStringCreateCopy( kCFAllocatorDefault,
 			    preferredUTI )) == NULL ) {
-	    fprintf( stderr, "failed to copy preferred UTI" );
+	    fprintf( stderr, "failed to copy preferred UTI\n" );
 	    rc = 2;
 	    goto duti_set_cleanup;
 	}
@@ -575,6 +867,7 @@ duti_default_app_for_extension( char *ext )
 {
     CFDictionaryRef	cf_info_dict = NULL;
     CFStringRef		cf_ext = NULL;
+    CFTypeRef		raw_bundle_id = NULL;
     CFStringRef		cf_app_bundle_id = NULL;
     CFStringRef		cf_app_name = NULL;
     CFURLRef		cf_app_url = NULL;
@@ -582,6 +875,11 @@ duti_default_app_for_extension( char *ext )
     char		*rext;
     char		tmp[ MAXPATHLEN ];
     int			rc = 2;
+
+    if ( !duti_is_valid_type_arg( ext )) {
+	fprintf( stderr, "invalid extension\n" );
+	return( rc );
+    }
 
     if (( rext = strrchr( ext, '.' )) == NULL ) {
 	rext = ext;
@@ -598,44 +896,55 @@ duti_default_app_for_extension( char *ext )
 
     err = LSGetApplicationForInfo( kLSUnknownType, kLSUnknownCreator, cf_ext,
 					kLSRolesAll, NULL, &cf_app_url );
-    if ( err != noErr ) {
+    if ( err != noErr || cf_app_url == NULL ) {
 	fprintf( stderr, "Failed to get default application for "
-			 "extension \'%s\'\n", rext );
+			 "extension \'" );
+	duti_fprint_sanitized( stderr, rext );
+	fprintf( stderr, "\'\n" );
 	goto duti_extension_cleanup;
     }
 
     err = LSCopyDisplayNameForURL( cf_app_url, &cf_app_name );
-    if ( err != noErr ) {
+    if ( err != noErr || cf_app_name == NULL ) {
 	fprintf( stderr, "Failed to get display name\n" );
 	goto duti_extension_cleanup;
     }
     if ( cf2c( cf_app_name, tmp, sizeof( tmp )) != 0 ) {
 	goto duti_extension_cleanup;
     }
-    printf( "%s\n", tmp );
+    duti_fprint_sanitized( stdout, tmp );
+    putchar( '\n' );
 
     if ( cfurl2path( cf_app_url, tmp, sizeof( tmp )) != 0 ) {
 	goto duti_extension_cleanup;
     }
-    printf( "%s\n", tmp );
+    duti_fprint_sanitized( stdout, tmp );
+    putchar( '\n' );
 
     cf_info_dict = CFBundleCopyInfoDictionaryInDirectory( cf_app_url );
     if ( cf_info_dict == NULL ) {
-	fprintf( stderr, "Failed to copy info dictionary from %s\n", tmp );
+	fprintf( stderr, "Failed to copy info dictionary from " );
+	duti_fprint_sanitized( stderr, tmp );
+	fprintf( stderr, "\n" );
 	goto duti_extension_cleanup;
     }
 
-    cf_app_bundle_id = CFDictionaryGetValue( cf_info_dict,
-					     kCFBundleIdentifierKey );
-    if ( cf_app_bundle_id == NULL ) {
-	fprintf( stderr, "Failed to get bundle identifier for %s\n", tmp );
+    raw_bundle_id = CFDictionaryGetValue( cf_info_dict,
+					  kCFBundleIdentifierKey );
+    if ( raw_bundle_id == NULL ||
+	    CFGetTypeID( raw_bundle_id ) != CFStringGetTypeID()) {
+	fprintf( stderr, "Failed to get bundle identifier for " );
+	duti_fprint_sanitized( stderr, tmp );
+	fprintf( stderr, "\n" );
 	goto duti_extension_cleanup;
     }
+    cf_app_bundle_id = ( CFStringRef )raw_bundle_id;
 
-    if ( cf2c( cf_app_bundle_id, tmp, sizeof( tmp )) != 0 ) { 
+    if ( cf2c( cf_app_bundle_id, tmp, sizeof( tmp )) != 0 ) {
 	goto duti_extension_cleanup;
     }
-    printf( "%s\n", tmp );
+    duti_fprint_sanitized( stdout, tmp );
+    putchar( '\n' );
 
     /* success */
     rc = 0;
@@ -657,15 +966,16 @@ duti_extension_cleanup:
     return( rc );
 }
 
-int
-duti_utis( char * uti ) {
-	CFStringRef		cf_uti_identifier = NULL;
-	CFStringRef		cf_uti_description = NULL;
-	CFDictionaryRef	cf_uti_declaration = NULL;
+    int
+duti_utis( char *uti )
+{
+    CFStringRef		cf_uti_identifier = NULL;
+    CFStringRef		cf_uti_description = NULL;
+    CFDictionaryRef	cf_uti_declaration = NULL;
     char		tmp[ MAXPATHLEN ];
     int			rc = 2;
 
-    if ( uti == NULL ) {
+    if ( !duti_is_valid_type_arg( uti )) {
 	fprintf( stderr, "Invalid UTI.\n" );
 	return( rc );
     }
@@ -674,24 +984,38 @@ duti_utis( char * uti ) {
 	return( rc );
     }
 
-	cf_uti_description = UTTypeCopyDescription(cf_uti_identifier);
-	if ( cf2c( cf_uti_description, tmp, sizeof( tmp )) != 0 ) {
-		goto duti_utis_cleanup;
-	}
-	CFRelease(cf_uti_description); cf_uti_description = NULL;
-	printf( "description: %s\n", tmp );
-	
-	cf_uti_declaration = UTTypeCopyDeclaration(cf_uti_identifier);
-	printf( "declaration: {\n" );
-	CFDictionaryApplyFunction(cf_uti_declaration, dump_cf_dictionary, "\t");
-	CFRelease(cf_uti_declaration); cf_uti_declaration = NULL;
-	printf( "}\n" );
+    cf_uti_description = UTTypeCopyDescription( cf_uti_identifier );
+    cf_uti_declaration = UTTypeCopyDeclaration( cf_uti_identifier );
 
-	/* success */
+    if ( cf_uti_description == NULL && cf_uti_declaration == NULL ) {
+	duti_fprint_sanitized( stderr, uti );
+	fprintf( stderr, ": no UTI information found\n" );
+	rc = 1;
+	goto duti_utis_cleanup;
+    }
+
+    if ( cf_uti_description != NULL ) {
+	if ( cf2c( cf_uti_description, tmp, sizeof( tmp )) != 0 ) {
+	    goto duti_utis_cleanup;
+	}
+	printf( "description: " );
+	duti_fprint_sanitized( stdout, tmp );
+	putchar( '\n' );
+    }
+
+    if ( cf_uti_declaration != NULL &&
+	    CFGetTypeID( cf_uti_declaration ) == CFDictionaryGetTypeID()) {
+	printf( "declaration: {\n" );
+	CFDictionaryApplyFunction( cf_uti_declaration, dump_cf_dictionary,
+		( void * )( uintptr_t )1 );
+	printf( "}\n" );
+    }
+
+    /* success */
     rc = 0;
 
 duti_utis_cleanup:
-    if ( cf_uti_identifier ) {
+    if ( cf_uti_identifier != NULL ) {
 	CFRelease( cf_uti_identifier );
     }
     if ( cf_uti_description != NULL ) {
@@ -701,20 +1025,26 @@ duti_utis_cleanup:
 	CFRelease( cf_uti_declaration );
     }
 
-	return rc;
+    return( rc );
 }
 
-int
-duti_utis_for_extension(char* ext) {
+    int
+duti_utis_for_extension( char *ext )
+{
     CFStringRef		cf_ext = NULL;
-	CFArrayRef		cf_array = NULL;
-	CFStringRef		cf_uti_description = NULL;
-	CFDictionaryRef	cf_uti_declaration = NULL;
-	CFIndex			index;
-	CFIndex			count;
+    CFArrayRef		cf_array = NULL;
+    CFStringRef		cf_uti_description = NULL;
+    CFDictionaryRef	cf_uti_declaration = NULL;
+    CFIndex		index;
+    CFIndex		count;
     char		*rext;
     char		tmp[ MAXPATHLEN ];
     int			rc = 2;
+
+    if ( !duti_is_valid_type_arg( ext )) {
+	fprintf( stderr, "invalid extension\n" );
+	return( rc );
+    }
 
     if (( rext = strrchr( ext, '.' )) == NULL ) {
 	rext = ext;
@@ -729,27 +1059,58 @@ duti_utis_for_extension(char* ext) {
 	return( rc );
     }
 
-	cf_array = UTTypeCreateAllIdentifiersForTag(kUTTagClassFilenameExtension, cf_ext, nil);
-	for (index = 0, count = CFArrayGetCount(cf_array); index < count; index++) {
-		CFStringRef cf_uti_identifier = CFArrayGetValueAtIndex(cf_array, index);
-		if ( cf2c( cf_uti_identifier, tmp, sizeof( tmp )) != 0 ) {
-		goto duti_utis_cleanup;
-		}
-		printf( "identifier: %s\n", tmp );
+    cf_array = UTTypeCreateAllIdentifiersForTag(
+		kUTTagClassFilenameExtension, cf_ext, NULL );
+    if ( cf_array == NULL || CFGetTypeID( cf_array ) != CFArrayGetTypeID()) {
+	fprintf( stderr, "No UTIs found for extension \'" );
+	duti_fprint_sanitized( stderr, rext );
+	fprintf( stderr, "\'\n" );
+	rc = 1;
+	goto duti_utis_cleanup;
+    }
 
-		cf_uti_description = UTTypeCopyDescription(cf_uti_identifier);
-		if ( cf2c( cf_uti_description, tmp, sizeof( tmp )) != 0 ) {
-		goto duti_utis_cleanup;
-		}
-		CFRelease(cf_uti_description); cf_uti_description = NULL;
-		printf( "description: %s\n", tmp );
+    count = CFArrayGetCount( cf_array );
+    for ( index = 0; index < count; index++ ) {
+	CFTypeRef raw_id = CFArrayGetValueAtIndex( cf_array, index );
+	CFStringRef cf_uti_identifier;
 
-		cf_uti_declaration = UTTypeCopyDeclaration(cf_uti_identifier);
-		printf( "declaration: {\n" );
-		CFDictionaryApplyFunction(cf_uti_declaration, dump_cf_dictionary, "\t");
-		CFRelease(cf_uti_declaration); cf_uti_declaration = NULL;
-		printf( "}\n" );
+	if ( raw_id == NULL || CFGetTypeID( raw_id ) != CFStringGetTypeID()) {
+	    continue;
 	}
+	cf_uti_identifier = ( CFStringRef )raw_id;
+
+	if ( cf2c( cf_uti_identifier, tmp, sizeof( tmp )) != 0 ) {
+	    goto duti_utis_cleanup;
+	}
+	printf( "identifier: " );
+	duti_fprint_sanitized( stdout, tmp );
+	putchar( '\n' );
+
+	cf_uti_description = UTTypeCopyDescription( cf_uti_identifier );
+	if ( cf_uti_description != NULL ) {
+	    if ( cf2c( cf_uti_description, tmp, sizeof( tmp )) != 0 ) {
+		goto duti_utis_cleanup;
+	    }
+	    CFRelease( cf_uti_description );
+	    cf_uti_description = NULL;
+	    printf( "description: " );
+	    duti_fprint_sanitized( stdout, tmp );
+	    putchar( '\n' );
+	}
+
+	cf_uti_declaration = UTTypeCopyDeclaration( cf_uti_identifier );
+	if ( cf_uti_declaration != NULL &&
+		CFGetTypeID( cf_uti_declaration ) == CFDictionaryGetTypeID()) {
+	    printf( "declaration: {\n" );
+	    CFDictionaryApplyFunction( cf_uti_declaration, dump_cf_dictionary,
+		    ( void * )( uintptr_t )1 );
+	    printf( "}\n" );
+	}
+	if ( cf_uti_declaration != NULL ) {
+	    CFRelease( cf_uti_declaration );
+	    cf_uti_declaration = NULL;
+	}
+    }
 
     /* success */
     rc = 0;
@@ -771,49 +1132,126 @@ duti_utis_cleanup:
     return( rc );
 }
 
-static void
-dump_cf_array( const void *value, void *context ) {
-	CFTypeID	typeID;
+    static void
+dump_cf_value( const void *value, unsigned int depth, int is_dict_value )
+{
+    CFTypeID		typeID;
     char		tmp[ MAXPATHLEN ];
 
-	typeID = CFGetTypeID( value );
-	if (typeID == CFStringGetTypeID()) {
-		if ( cf2c( value, tmp, sizeof( tmp )) != 0 ) {
-		return;
-		}
-		printf( "%s%s\n", (char *) context, tmp );
-	} else {
-		printf( "%sunhandled value\n", (char *) context );
+    if ( depth > DUTI_MAX_DUMP_DEPTH ) {
+	if ( !is_dict_value ) {
+	    print_tabs( DUTI_MAX_DUMP_DEPTH );
 	}
+	printf( "<max nesting depth exceeded>\n" );
+	return;
+    }
+
+    if ( value == NULL ) {
+	if ( !is_dict_value ) {
+	    print_tabs( depth );
+	}
+	printf( "(null)\n" );
+	return;
+    }
+
+    typeID = CFGetTypeID( value );
+    if ( typeID == CFStringGetTypeID()) {
+	if ( cf2c(( CFStringRef )value, tmp, sizeof( tmp )) != 0 ) {
+	    if ( is_dict_value ) {
+		printf( "<unconvertible string>\n" );
+	    }
+	    return;
+	}
+	if ( !is_dict_value ) {
+	    print_tabs( depth );
+	}
+	duti_fprint_sanitized( stdout, tmp );
+	putchar( '\n' );
+    } else if ( typeID == CFArrayGetTypeID()) {
+	if ( depth >= DUTI_MAX_DUMP_DEPTH ) {
+	    if ( !is_dict_value ) {
+		print_tabs( depth );
+	    }
+	    printf( "<max nesting depth exceeded>\n" );
+	    return;
+	}
+	if ( !is_dict_value ) {
+	    print_tabs( depth );
+	}
+	printf( "[\n" );
+	CFArrayApplyFunction(( CFArrayRef )value,
+		CFRangeMake( 0, CFArrayGetCount(( CFArrayRef )value )),
+		dump_cf_array, ( void * )( uintptr_t )( depth + 1 ));
+	print_tabs( depth );
+	printf( "]\n" );
+    } else if ( typeID == CFDictionaryGetTypeID()) {
+	if ( depth >= DUTI_MAX_DUMP_DEPTH ) {
+	    if ( !is_dict_value ) {
+		print_tabs( depth );
+	    }
+	    printf( "<max nesting depth exceeded>\n" );
+	    return;
+	}
+	if ( !is_dict_value ) {
+	    print_tabs( depth );
+	}
+	printf( "{\n" );
+	CFDictionaryApplyFunction(( CFDictionaryRef )value, dump_cf_dictionary,
+		( void * )( uintptr_t )( depth + 1 ));
+	print_tabs( depth );
+	printf( "}\n" );
+    } else {
+	if ( !is_dict_value ) {
+	    print_tabs( depth );
+	    printf( "unhandled value\n" );
+	} else {
+	    printf( "unhandled key\n" );
+	}
+    }
 }
 
-static void
-dump_cf_dictionary( const void *key, const void *value, void *context ) {
-	CFTypeID	typeID;
+    static void
+dump_cf_array( const void *value, void *context )
+{
+    dump_cf_value( value, ( unsigned int )( uintptr_t )context, 0 );
+}
+
+    static void
+dump_cf_dictionary( const void *key, const void *value, void *context )
+{
     char		tmp[ MAXPATHLEN ];
+    unsigned int	depth = ( unsigned int )( uintptr_t )context;
 
-	if ( cf2c( key, tmp, sizeof( tmp )) != 0 ) {
+    if ( depth > DUTI_MAX_DUMP_DEPTH ) {
+	print_tabs( DUTI_MAX_DUMP_DEPTH );
+	printf( "<max nesting depth exceeded>\n" );
 	return;
-	}
-	printf( "%s%s = ", (char *) context, tmp );
+    }
 
-	typeID = CFGetTypeID( value );
-	if (typeID == CFStringGetTypeID()) {
-		if ( cf2c( value, tmp, sizeof( tmp )) != 0 ) {
-		return;
-		}
-		printf( "%s\n", tmp );
-	} else if (typeID == CFArrayGetTypeID()) {
-		printf( "[\n" );
-		sprintf(tmp, "%s\t", (char *) context );
-		CFArrayApplyFunction(value, CFRangeMake( 0, CFArrayGetCount( value )), dump_cf_array, tmp);
-		printf( "%s]\n", (char *) context );
-	} else if (typeID == CFDictionaryGetTypeID()) {
-		printf( "{\n" );
-		sprintf(tmp, "%s\t", (char *) context );
-		CFDictionaryApplyFunction(value, dump_cf_dictionary, tmp);
-		printf( "%s}\n", (char *) context );
-	} else {
-		printf( "unhandled key\n");
-	}
+    if ( key == NULL || CFGetTypeID( key ) != CFStringGetTypeID()) {
+	return;
+    }
+    if ( cf2c(( CFStringRef )key, tmp, sizeof( tmp )) != 0 ) {
+	return;
+    }
+    print_tabs( depth );
+    duti_fprint_sanitized( stdout, tmp );
+    printf( " = " );
+
+    dump_cf_value( value, depth, 1 );
+}
+
+    int
+dirsethandler( char *dirpath )
+{
+    int			dfd;
+
+    if ( dirpath == NULL ) {
+	return( 2 );
+    }
+    if (( dfd = open( dirpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) < 0 ) {
+	fprintf( stderr, "opendir %s: %s\n", dirpath, strerror( errno ));
+	return( 2 );
+    }
+    return( dirsethandler_fd( dfd, dirpath ));
 }

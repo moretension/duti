@@ -436,30 +436,3 @@ duti_open_regular_file( int dirfd, const char *path )
 
     return( fd );
 }
-
-    void
-lladd( const char *path, struct ll **head )
-{
-    struct ll		*new;
-    struct ll		**cur;
-
-    if ( path == NULL || head == NULL ) {
-	return;
-    }
-    if (( new = ( struct ll * )malloc( sizeof( struct ll ))) == NULL ) {
-	perror( "malloc" );
-	exit( 2 );
-    }
-    if (( new->l_path = strdup( path )) == NULL ) {
-	free( new );
-	perror( "strdup" );
-	exit( 2 );
-    }
-    for ( cur = head; *cur != NULL; cur = &( *cur )->l_next ) {
-	if ( strcmp(( *cur )->l_path, new->l_path ) > 0 ) {
-	    break;
-	}
-    }
-    new->l_next = *cur;
-    *cur = new;
-}
