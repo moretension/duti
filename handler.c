@@ -1240,18 +1240,3 @@ dump_cf_dictionary( const void *key, const void *value, void *context )
 
     dump_cf_value( value, depth, 1 );
 }
-
-    int
-dirsethandler( char *dirpath )
-{
-    int			dfd;
-
-    if ( dirpath == NULL ) {
-	return( 2 );
-    }
-    if (( dfd = open( dirpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) < 0 ) {
-	fprintf( stderr, "opendir %s: %s\n", dirpath, strerror( errno ));
-	return( 2 );
-    }
-    return( dirsethandler_fd( dfd, dirpath ));
-}

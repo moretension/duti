@@ -23,7 +23,6 @@ int		fsethandler_fd( int, const char * );
 int		psethandler( char * );
 int		psethandler_fd( int, const char * );
 int		duti_apply_regfile_fd( int, const char * );
-int		dirsethandler( char * );
 int		dirsethandler_fd( int, const char * );
 
 int		uti_handler_show( char *uti, int showall );
