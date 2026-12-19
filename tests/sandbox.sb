@@ -1,0 +1,24 @@
+;; macOS Seatbelt sandbox profile for running duti tests safely without
+;; modifying host macOS LaunchServices preferences or files outside temp dirs.
+(version 1)
+
+(allow default)
+
+;; Block Mach IPC to LaunchServices daemons so tests can never mutate
+;; host macOS default application or URL scheme handlers.
+(deny mach-lookup
+    (global-name-prefix "com.apple.lsd.")
+    (global-name "com.apple.coreservices.launchservicesd")
+    (global-name "com.apple.CoreServices.coreservicesd")
+    (global-name "com.apple.coreservices.quarantine-resolver"))
+
+;; Block all filesystem writes outside temporary test directories and standard
+;; null/tty/fd devices.
+(deny file-write*)
+(allow file-write*
+    (subpath "/tmp")
+    (subpath "/private/tmp")
+    (subpath "/private/var/folders")
+    (literal "/dev/null")
+    (literal "/dev/tty")
+    (regex #"^/dev/fd/"))
