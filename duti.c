@@ -6,14 +6,16 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "handler.h"
+#include "util.h"
 
-extern char		*duti_version;
-extern int		nroles;
+extern const char	*duti_version;
 int			verbose = 0;
 
 struct roles		rtm[] = {
@@ -24,29 +26,67 @@ struct roles		rtm[] = {
     { "all",    kLSRolesAll },
 };
 
+    static void
+print_usage( const char *progname )
+{
+    fprintf( stderr, "usage: " );
+    duti_fprint_sanitized( stderr, progname );
+    fprintf( stderr, " [ -hvV ] [ -d uti ] [ -l uti ] "
+		     "[ -e ext ] [ -u uti ] [ settings_path ]\n" );
+    fprintf( stderr, "usage: " );
+    duti_fprint_sanitized( stderr, progname );
+    fprintf( stderr, " -s bundle_id { uti | url_scheme } [ role ]\n" );
+    fprintf( stderr, "usage: " );
+    duti_fprint_sanitized( stderr, progname );
+    fprintf( stderr, " -x extension\n" );
+}
+
     int
 main( int ac, char *av[] )
 {
     struct stat		st;
     int			c, err = 0;
     int			set = 0;
-    int			( *handler_f )( char * );
+    int			fd;
     char		*path = NULL;
-    char		*p;
+    const char		*progname;
 
-    extern int		optind;
+    extern int		optind, opterr, optopt;
     extern char		*optarg;
 
-    while (( c = getopt( ac, av, "d:e:l:hsu:Vvx:" )) != -1 ) {
+    nroles = ( int )( sizeof( rtm ) / sizeof( rtm[ 0 ] ));
+    if ( ac < 0 || av == NULL ) {
+	fprintf( stderr, "duti: invalid arguments\n" );
+	exit( 1 );
+    }
+    progname = ( ac > 0 && av[ 0 ] != NULL ) ? av[ 0 ] : "duti";
+
+    /* Suppress libc getopt() diagnostics so argv[0] is never printed raw. */
+    opterr = 0;
+    while (( c = getopt( ac, av, ":d:e:l:hsu:Vvx:" )) != -1 ) {
 	switch ( c ) {
 	case 'd':	/* show default handler for UTI */
 	    return( uti_handler_show( optarg, 0 ));
 
 	case 'e':	/* UTI declarations for extension */
-		return( duti_utis_for_extension( optarg ));
+	    return( duti_utis_for_extension( optarg ));
 
 	case 'h':	/* help */
+	    err++;
+	    break;
+
+	case ':':	/* missing option argument */
+	    duti_fprint_sanitized( stderr, progname );
+	    fprintf( stderr, ": option requires an argument -- %c\n",
+		    ( optopt >= 0x20 && optopt < 0x7f ) ? optopt : '?' );
+	    err++;
+	    break;
+
+	case '?':	/* unknown option */
 	default:
+	    duti_fprint_sanitized( stderr, progname );
+	    fprintf( stderr, ": illegal option -- %c\n",
+		    ( optopt >= 0x20 && optopt < 0x7f ) ? optopt : '?' );
 	    err++;
 	    break;
 
@@ -58,7 +98,7 @@ main( int ac, char *av[] )
 	    break;
 
 	case 'u':	/* UTI declarations */
-		return( duti_utis( optarg ));
+	    return( duti_utis( optarg ));
 
 	case 'V':	/* version */
 	    printf( "%s\n", duti_version );
@@ -73,77 +113,99 @@ main( int ac, char *av[] )
 	}
     }
 
-    nroles = sizeof( rtm ) / sizeof( rtm[ 0 ] );
-
-    switch (( ac - optind )) {
-    case 0 :	/* read from stdin */
-	if ( set ) {
-	    err++;
-	}
-	break;
-
-    case 1 :	/* read from file or directory */
-	if ( set ) {
-	    err++;
-	}
-	path = av[ optind ];
-	break;
-
-    case 2 :	/* set URI handler */
-	if ( set ) {
-	    return( duti_handler_set( av[ optind ],
-		    av[ optind + 1 ], NULL ));
-	}
-	/* this fallthrough works because set == 0 */
-	
-    case 3 :	/* set UTI handler */
-	if ( set ) {
-	    return( duti_handler_set( av[ optind ],
-		    av[ optind + 1 ], av[ optind + 2 ] ));
-	}
-	/* fallthrough to error */
-    
-    default :	/* error */
-	err++;
-	break;
-    }
-
-    if ( err ) {
-	fprintf( stderr, "usage: %s [ -hvV ] [ -d uti ] [ -l uti ] "
-			 "[ settings_path ]\n", av[ 0 ] );
-	fprintf( stderr, "usage: %s -s bundle_id { uti | url_scheme } "
-			 "[ role ]\n", av[ 0 ] );
-	fprintf( stderr, "usage: %s -x extension\n", av[ 0 ] );
-	exit( 1 );
-    }
-
-    /* by default, read from a FILE stream */
-    handler_f = fsethandler;
-
-    if ( path ) {
-	if ( stat( path, &st ) != 0 ) {
-	    fprintf( stderr, "stat %s: %s\n", path, strerror( errno ));
-	    exit( 2 );
-	}
-	switch ( st.st_mode & S_IFMT ) {
-	case S_IFDIR:	/* directory of settings files */
-	    handler_f = dirsethandler;
-	    break;
-
-	case S_IFREG:	/* settings file or plist */
-	    if (( p = strrchr( path, '.' )) != NULL ) {
-		p++;
-		if ( strcmp( p, "plist" ) == 0 ) {
-		    handler_f = psethandler;
-		}
+    if ( !err ) {
+	switch (( ac - optind )) {
+	case 0 :	/* read from stdin */
+	    if ( set ) {
+		err++;
 	    }
 	    break;
 
-	default:
-	    fprintf( stderr, "%s: not a supported settings path\n", path );
-	    exit( 1 );
+	case 1 :	/* read from file or directory */
+	    if ( set ) {
+		err++;
+	    }
+	    path = av[ optind ];
+	    break;
+
+	case 2 :	/* set URI handler */
+	    if ( set ) {
+		return( duti_handler_set( av[ optind ],
+			av[ optind + 1 ], NULL ));
+	    }
+	    err++;
+	    break;
+
+	case 3 :	/* set UTI handler */
+	    if ( set ) {
+		return( duti_handler_set( av[ optind ],
+			av[ optind + 1 ], av[ optind + 2 ] ));
+	    }
+	    err++;
+	    break;
+
+	default :	/* error */
+	    err++;
+	    break;
 	}
     }
 
-    return( handler_f( path ));
+    if ( err ) {
+	print_usage( progname );
+	exit( 1 );
+    }
+
+    if ( path == NULL ) {
+	return( fsethandler( NULL ));
+    }
+
+    /*
+     * Open path once with O_NONBLOCK | O_CLOEXEC and inspect with fstat()
+     * to avoid TOCTOU races and hanging on FIFOs/special files.
+     */
+    if (( fd = open( path, O_RDONLY | O_NONBLOCK | O_CLOEXEC )) < 0 ) {
+	fprintf( stderr, "open " );
+	duti_fprint_sanitized( stderr, path );
+	fprintf( stderr, ": %s\n", strerror( errno ));
+	exit( 2 );
+    }
+
+    if ( fstat( fd, &st ) != 0 ) {
+	int saved_errno = errno;
+	close( fd );
+	fprintf( stderr, "fstat " );
+	duti_fprint_sanitized( stderr, path );
+	fprintf( stderr, ": %s\n", strerror( saved_errno ));
+	exit( 2 );
+    }
+
+    switch ( st.st_mode & S_IFMT ) {
+    case S_IFDIR:	/* directory of settings files */
+	if ( duti_clear_nonblock( fd ) != 0 ) {
+	    int saved_errno = errno;
+	    close( fd );
+	    fprintf( stderr, "fcntl " );
+	    duti_fprint_sanitized( stderr, path );
+	    fprintf( stderr, ": %s\n", strerror( saved_errno ));
+	    exit( 2 );
+	}
+	return( dirsethandler_fd( fd, path ));
+
+    case S_IFREG:	/* settings file or plist */
+	if ( duti_clear_nonblock( fd ) != 0 ) {
+	    int saved_errno = errno;
+	    close( fd );
+	    fprintf( stderr, "fcntl " );
+	    duti_fprint_sanitized( stderr, path );
+	    fprintf( stderr, ": %s\n", strerror( saved_errno ));
+	    exit( 2 );
+	}
+	return( duti_apply_regfile_fd( fd, path ));
+
+    default:
+	close( fd );
+	duti_fprint_sanitized( stderr, path );
+	fprintf( stderr, ": not a supported settings path\n" );
+	exit( 1 );
+    }
 }
